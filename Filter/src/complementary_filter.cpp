@@ -353,7 +353,7 @@ public:
 
     _params["lift_enter"] = 0.30;
     _params["lift_exit"]  = 0.10;
-    _params["lift_readings"]   = 3;
+    _params["lift_readings"]   = 10;
     _params["ground_readings"] = 1;
   
     _params["b_hp_attitude"] = {1.0, 0.0, 0.0, 0.0};
