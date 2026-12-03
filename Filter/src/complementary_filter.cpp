@@ -322,7 +322,18 @@ public:
     out["filter"]["x_F"] = _x_F;
     out["filter"]["y_F"] = _y_F;
 
-    // This sets the agent_id field in the output json object, only when not empty
+    // Fused pose as a 4x4 homogeneous matrix (planar: rotation about z only)
+    double c = cos(_current_attitude_F);
+    double s = sin(_current_attitude_F);
+    out["filter"]["H"] = json::array({
+      json::array({c,   -s,   0.0, _x_F}),
+      json::array({s,    c,   0.0, _y_F}),
+      json::array({0.0,  0.0, 1.0, 0.0 }),
+      json::array({0.0,  0.0, 0.0, 1.0 })
+    });
+
+    // This sets the agent_id field in the output json object, only when it is
+    // not empty
     if (!_agent_id.empty()) out["agent_id"] = _agent_id;
 
     if (!_time_ok) { return return_type::warning; }  // publish, with _error attached
