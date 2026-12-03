@@ -277,10 +277,18 @@ public:
       }
       _attitude_H_pred += _delta_attitude_EG;
       attitude_complementary_filter();             // Step 6
-      encoder_gyro_position_estimate();            // Step 7
-      _x_H_pred += _current_x_EG - _prev_x_EG;
-      _y_H_pred += _current_y_EG - _prev_y_EG;
-      position_complementary_filter();             // Steps 8-9
+
+      if (_wheels_lifted) {
+        // Wheels off the ground: encoders are meaningless, HTC position is the truth
+        reset_position_to_htc();   // keep odometry and filter histories at the HTC pose
+        _x_F = _x_H_pred;
+        _y_F = _y_H_pred;
+      } else {
+        encoder_gyro_position_estimate();            // Step 7
+        _x_H_pred += _current_x_EG - _prev_x_EG;
+        _y_H_pred += _current_y_EG - _prev_y_EG;
+        position_complementary_filter();             // Steps 8-9
+      }
     }
 
     // Data output
@@ -618,6 +626,14 @@ private:
     } else {
       _delta_attitude_EG = 0.0;                 // no valid gyro either: assume no turn
     }
+  }
+
+  // Snap the position estimate and filters to the current HTC position
+  void reset_position_to_htc() {
+    _current_x_EG = _prev_x_EG = _x_H_pred;
+    _current_y_EG = _prev_y_EG = _y_H_pred;
+    _HP_x.init(_current_x_EG);  _LP_x.init(_x_H_pred);
+    _HP_y.init(_current_y_EG);  _LP_y.init(_y_H_pred);
   }
 
   void encoder_gyro_attitude_estimate() {
