@@ -303,6 +303,7 @@ public:
     out["maneuver"]["u"] = _u;
     out["maneuver"]["q"] = _q;
     out["maneuver"]["xi_R"] = _xi_R;
+    out["maneuver"]["wheels_lifted"] = _wheels_lifted;
 
     out["fusion"]["delta_attitude_EG"] = _delta_attitude_EG;
     out["fusion"]["attitude_EG"] = _attitude_EG;
@@ -346,11 +347,11 @@ public:
     // (e.g. agent_id, etc.)
     Filter::set_params(params);
 
-    _params["s_ref"]     = 0.001; // TODO: Tune the actual value here or .ini
+    _params["s_ref"]     = 0.0005; // TODO: Tune the actual value here or .ini
     _params["gyro_bias"] = 0.0;
     _params["max_gyro_extrapolation"] = 0.1;
 
-    _params["lift_enter"] = 0.20;
+    _params["lift_enter"] = 0.30;
     _params["lift_exit"]  = 0.10;
     _params["lift_readings"]   = 3;
     _params["ground_readings"] = 1;
