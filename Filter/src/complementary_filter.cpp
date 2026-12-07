@@ -52,6 +52,8 @@ double time_diff(double t1, double t2) {
   return diff;
 }
 
+double wrap(double angle) { return atan2(sin(angle), cos(angle)); }
+
 // Allows checking time of gyro sample
 struct GyroSample {
   double time;     // [s]
@@ -217,22 +219,20 @@ public:
         return return_type::retry;
       }
 
+      // Updating class variables
       if (_first_htc) {
         _attitude_H_pred = yaw_H;
-        _z_floor = z;
+        _x_H_pred = x;
+        _y_H_pred = y;
         _first_htc = false;
       } else {
-        double d = yaw_H - _attitude_H_pred;
-        d = atan2(sin(d), cos(d));  // wrap the change into [-pi, pi]
-        _attitude_H_pred += d;
+        // Move beta of the way towards the new sample. Full step while lifted
+        // (HTC is the truth) and before the filters start (no prediction yet).
+        double b = (_wheels_lifted || !_filters_initialized) ? 1.0 : _beta_htc;
+        _attitude_H_pred += b * wrap(yaw_H - _attitude_H_pred);
+        _x_H_pred += b * (x - _x_H_pred);
+        _y_H_pred += b * (y - _y_H_pred);
       }
-
-      // Checking if robot lifted
-      update_lift_detection(z);
-
-      // Updating class variables
-      _x_H_pred = x;
-      _y_H_pred = y;
     }
 
     return return_type::retry; // Ignore all other topics
@@ -242,12 +242,10 @@ public:
   // Runs once per received driver message. Filters attitude and position data of
   // the robot, received from encoders, gyro and HTC. 
   return_type process(json &out, vector<unsigned char> *blob = nullptr) override {
-    // TODO Testing:
-    // mu and rho variables
-    // validate other variables with known robot movement
 
     encoder_increments();                 // Step 1
     gyro_increment();                     // Step 2
+    update_lift_detection();
     maneuver_weights();                   // Step 3
     encoder_gyro_attitude_fusion();       // Step 4
     wheels_lifted_override();             // overrides steps 1 and 4 while lifted
@@ -311,7 +309,6 @@ public:
     out["maneuver"]["u"] = _u;
     out["maneuver"]["q"] = _q;
     out["maneuver"]["xi_R"] = _xi_R;
-    out["maneuver"]["wheels_lifted"] = _wheels_lifted;
 
     out["fusion"]["delta_attitude_EG"] = _delta_attitude_EG;
     out["fusion"]["attitude_EG"] = _attitude_EG;
@@ -319,11 +316,11 @@ public:
     out["htc"]["x_H_pred"] = _x_H_pred;
     out["htc"]["y_H_pred"] = _y_H_pred;
     out["htc"]["attitude_H_pred"] = _attitude_H_pred;
-    out["htc"]["z_rel"] = _z_rel;
 
     out["status"]["wheels_lifted"] = _wheels_lifted;
     out["status"]["filters_initialized"] = _filters_initialized;
     out["status"]["gyro_ok"] = _gyro_ok;
+    out["status"]["yaw_res"] = _yaw_res;
 
     out["filter"]["attitude_F"] = _current_attitude_F;
     out["filter"]["x_EG"] = _current_x_EG;
@@ -355,14 +352,15 @@ public:
     // (e.g. agent_id, etc.)
     Filter::set_params(params);
 
-    _params["s_ref"]     = 0.0005; // TODO: Tune the actual value here or .ini
+    _params["s_ref"]     = 0.0005;
     _params["gyro_bias"] = 0.0;
     _params["max_gyro_extrapolation"] = 0.1;
 
-    _params["lift_enter"] = 0.30;
-    _params["lift_exit"]  = 0.10;
-    _params["lift_readings"]   = 10;
-    _params["ground_readings"] = 1;
+    _params["beta_htc"] = 0.7;
+    _params["lift_res_enter"] = 0.35;   // [rad/s] normal driving stays below ~0.2
+    _params["lift_res_exit"]  = 0.10;   // [rad/s]
+    _params["lift_res_tau"]   = 0.1;    // [s]
+    _params["lift_calm_time"] = 0.5;    // [s]
   
     _params["b_hp_attitude"] = {1.0, 0.0, 0.0, 0.0};
     _params["b_lp_attitude"] = {0.0, 0.0, 0.0, 0.0};
@@ -390,10 +388,11 @@ public:
     _gyro_bias = _params["gyro_bias"].get<double>();
     _max_gyro_extrapolation = _params["max_gyro_extrapolation"].get<double>();
 
-    _lift_enter = _params["lift_enter"].get<double>();
-    _lift_exit  = _params["lift_exit"].get<double>();
-    _lift_readings   = _params["lift_readings"].get<int>();
-    _ground_readings = _params["ground_readings"].get<int>();
+    _beta_htc = _params["beta_htc"].get<double>();
+    _lift_res_enter = _params["lift_res_enter"].get<double>();
+    _lift_res_exit  = _params["lift_res_exit"].get<double>();
+    _lift_res_tau   = _params["lift_res_tau"].get<double>();
+    _lift_calm_time = _params["lift_calm_time"].get<double>();
 
     _HP_attitude.b = _params["b_hp_attitude"].get<array<double, 4>>();
     _LP_attitude.b = _params["b_lp_attitude"].get<array<double, 4>>();
@@ -415,8 +414,14 @@ public:
       _params_ok = false;
       return;
     }
-    if (_lift_exit >= _lift_enter || _lift_readings < 1 || _ground_readings < 1) {
-      _error = "Need lift_exit < lift_enter, and lift_readings, ground_readings >= 1";
+    if (_beta_htc <= 0 || _beta_htc > 1) {
+      _error = "beta_htc must be in (0, 1]";
+      _params_ok = false;
+      return;
+    }
+    if (_lift_res_exit <= 0 || _lift_res_exit >= _lift_res_enter ||
+        _lift_res_tau <= 0 || _lift_calm_time <= 0) {
+      _error = "Need 0 < lift_res_exit < lift_res_enter, and lift_res_tau, lift_calm_time > 0";
       _params_ok = false;
       return;
     }
@@ -472,6 +477,7 @@ private:
   const double _enc_res = 4096.0;     // [ticks] Ticks per rev
   double _s_ref = 0.0;                // [m] Reference for true movement, set in set_params
   const double _epsilon = 1e-9;       // Constant that hinders division by 0 in step 4
+  double _beta_htc = 0.0;             // offset position gain per HTC sample
 
   // Encoder variables
   int _prev_enc_n_L = 0;            // [ticks]
@@ -497,16 +503,15 @@ private:
   double _xi_R = 0.0;        // [0, 4] Indicates trust in encoder vs. gyro
 
   // Lift detection
-  bool   _wheels_lifted = false;   // True while the wheels are off the ground
-  double _z_floor = 0.0;           // [m] HTC height of the wheel midpoint on the floor
-  double _z_rel = 0.0;             // [m] Current height above the floor
-  int    _lift_count = 0;          // Consecutive HTC readings meeting the switch condition
+  bool   _wheels_lifted = false;  // True while the wheels are off the ground
+  double _yaw_res = 0.0;          // [rad/s] smoothed |encoder yaw rate - gyro yaw rate|
+  double _calm_time = 0.0;        // [s] how long the residual has been low while lifted
 
   // Lift detection parameters (set in set_params)
-  double _lift_enter = 0.0;       // [m] Above this = lifted
-  double _lift_exit = 0.0;        // [m] Below this = back on the ground
-  int    _lift_readings = 0;      // Readings in a row needed to switch to lifted
-  int    _ground_readings = 0;    // Readings in a row needed to switch back
+  double _lift_res_enter = 0.0;   // [rad/s] above this: lifted
+  double _lift_res_exit = 0.0;    // [rad/s] below this (for _lift_calm_time): back on the ground
+  double _lift_res_tau = 0.0;     // [s] smoothing of the residual
+  double _lift_calm_time = 0.0;   // [s]
 
   // Encoder-gyro fusion variables
   double _delta_attitude_EG = 0.0;   // [rad]
@@ -599,17 +604,18 @@ private:
     _delta_attitude_EG = (_delta_attitude_E + xi2_R * _delta_attitude_G) / (1 + xi2_R);
   }
 
-  // Lift detection from the HTC height of the wheel midpoint.
+  // Lift detection from encoder/gyro yaw-rate inconsistency.
   // Switching needs several readings in a row
-  void update_lift_detection(double z) {
-    _z_rel = fabs(z - _z_floor);
+  void update_lift_detection() {
+    if (!_time_ok || !_gyro_ok) { return; }
+    double res = fabs(_delta_attitude_E - _delta_attitude_G) / _T_c;     // [rad/s]
+    _yaw_res += _T_c / (_lift_res_tau + _T_c) * (res - _yaw_res);        // smoothing
 
     if (!_wheels_lifted) {
-      _lift_count = (_z_rel > _lift_enter) ? _lift_count + 1 : 0;
-      if (_lift_count >= _lift_readings) { _wheels_lifted = true; _lift_count = 0; }
+      if (_yaw_res > _lift_res_enter) { _wheels_lifted = true; _calm_time = 0.0; }
     } else {
-      _lift_count = (_z_rel < _lift_exit) ? _lift_count + 1 : 0;
-      if (_lift_count >= _ground_readings) { _wheels_lifted = false; _lift_count = 0; }
+      _calm_time = (_yaw_res < _lift_res_exit) ? _calm_time + _T_c : 0.0;
+      if (_calm_time >= _lift_calm_time) { _wheels_lifted = false; }
     }
   }
 
