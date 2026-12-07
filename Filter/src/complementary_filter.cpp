@@ -214,7 +214,7 @@ public:
       double x = H[0][3].get<double>();
       double y = H[1][3].get<double>();
       double z = H[2][3].get<double>();
-      double yaw_H = atan2(H[1][0].get<double>(), H[0][0].get<double>());
+      double yaw_H = atan2(H[1][0].get<double>(), H[0][0].get<double>()) - _htc_yaw_offset;
       if (!isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(yaw_H)) {
         return return_type::retry;
       }
@@ -357,6 +357,7 @@ public:
     _params["max_gyro_extrapolation"] = 0.1;
 
     _params["beta_htc"] = 0.7;
+    _params["htc_yaw_offset"] = 0.0;    // [rad] tracker yaw minus walker heading
     _params["lift_res_enter"] = 0.35;   // [rad/s] normal driving stays below ~0.2
     _params["lift_res_exit"]  = 0.10;   // [rad/s]
     _params["lift_res_tau"]   = 0.1;    // [s]
@@ -389,6 +390,7 @@ public:
     _max_gyro_extrapolation = _params["max_gyro_extrapolation"].get<double>();
 
     _beta_htc = _params["beta_htc"].get<double>();
+    _htc_yaw_offset = _params["htc_yaw_offset"].get<double>();
     _lift_res_enter = _params["lift_res_enter"].get<double>();
     _lift_res_exit  = _params["lift_res_exit"].get<double>();
     _lift_res_tau   = _params["lift_res_tau"].get<double>();
@@ -422,6 +424,11 @@ public:
     if (_lift_res_exit <= 0 || _lift_res_exit >= _lift_res_enter ||
         _lift_res_tau <= 0 || _lift_calm_time <= 0) {
       _error = "Need 0 < lift_res_exit < lift_res_enter, and lift_res_tau, lift_calm_time > 0";
+      _params_ok = false;
+      return;
+    }
+    if (fabs(_htc_yaw_offset) > M_PI / 4) {
+      _error = "htc_yaw_offset must be in radians and below 45 deg";
       _params_ok = false;
       return;
     }
@@ -477,7 +484,8 @@ private:
   const double _enc_res = 4096.0;     // [ticks] Ticks per rev
   double _s_ref = 0.0;                // [m] Reference for true movement, set in set_params
   const double _epsilon = 1e-9;       // Constant that hinders division by 0 in step 4
-  double _beta_htc = 0.0;             // offset position gain per HTC sample
+  double _beta_htc = 0.0;             // offset gain per HTC sample, set in set_params
+  double _htc_yaw_offset = 0.0;       // [rad] tracker yaw minus walker heading, set in set_params
 
   // Encoder variables
   int _prev_enc_n_L = 0;            // [ticks]
