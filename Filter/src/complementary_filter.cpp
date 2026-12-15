@@ -187,13 +187,10 @@ public:
         double dt = time_diff(_newest_gyro.time, t);
 
         if (dt <= 0.0) { return return_type::retry; }  // Duplicate or out of order
-        if (dt > 1.0) {                                // Gap: restart integration
-          _prev_attitude_G = NAN;                      // Next step falls back to encoder
-          _newest_gyro = {t, w, 0.0};
-        } else {
-          double attitude = _newest_gyro.attitude + dt * (_newest_gyro.w + w) / 2.0; // Trapezoid
-          _newest_gyro = {t, w, attitude};
-        }
+
+        // Trapezoid integration of the rate between the previous and this gyro sample
+        double attitude = _newest_gyro.attitude + dt * (_newest_gyro.w + w) / 2.0;
+        _newest_gyro = {t, w, attitude};
       }
     }
 
@@ -321,7 +318,7 @@ public:
     out["status"]["wheels_lifted"] = _wheels_lifted;
     out["status"]["filters_initialized"] = _filters_initialized;
     out["status"]["gyro_ok"] = _gyro_ok;
-    out["status"]["yaw_res"] = _yaw_res;
+    out["status"]["yaw_res"] = _yaw_rate_mismatch_filt;
 
     out["filter"]["attitude_F"] = _current_attitude_F;
     out["filter"]["x_EG"] = _current_x_EG;
@@ -359,10 +356,10 @@ public:
 
     _params["beta_htc"] = 0.7;
     _params["htc_yaw_offset"] = 0.0;    // [rad] tracker yaw minus walker heading
-    _params["lift_res_enter"] = 0.35;   // [rad/s] normal driving stays below ~0.2
-    _params["lift_res_exit"]  = 0.10;   // [rad/s]
-    _params["lift_res_tau"]   = 0.1;    // [s]
-    _params["lift_calm_time"] = 0.5;    // [s]
+    _params["lift_enter_threshold"] = 0.35;   // [rad/s] normal driving stays below ~0.2
+    _params["lift_exit_threshold"]  = 0.10;   // [rad/s]
+    _params["mismatch_filter_tau"]  = 0.1;    // [s]
+    _params["lift_exit_hold_time"]  = 0.5;    // [s]
   
     _params["b_hp_attitude"] = {1.0, 0.0, 0.0, 0.0};
     _params["b_lp_attitude"] = {0.0, 0.0, 0.0, 0.0};
@@ -392,10 +389,10 @@ public:
 
     _beta_htc = _params["beta_htc"].get<double>();
     _htc_yaw_offset = _params["htc_yaw_offset"].get<double>();
-    _lift_res_enter = _params["lift_res_enter"].get<double>();
-    _lift_res_exit  = _params["lift_res_exit"].get<double>();
-    _lift_res_tau   = _params["lift_res_tau"].get<double>();
-    _lift_calm_time = _params["lift_calm_time"].get<double>();
+    _lift_enter_threshold = _params["lift_enter_threshold"].get<double>();
+    _lift_exit_threshold  = _params["lift_exit_threshold"].get<double>();
+    _mismatch_filter_tau  = _params["mismatch_filter_tau"].get<double>();
+    _lift_exit_hold_time  = _params["lift_exit_hold_time"].get<double>();
 
     _HP_attitude.b = _params["b_hp_attitude"].get<array<double, 4>>();
     _LP_attitude.b = _params["b_lp_attitude"].get<array<double, 4>>();
@@ -422,9 +419,9 @@ public:
       _params_ok = false;
       return;
     }
-    if (_lift_res_exit <= 0 || _lift_res_exit >= _lift_res_enter ||
-        _lift_res_tau <= 0 || _lift_calm_time <= 0) {
-      _error = "Need 0 < lift_res_exit < lift_res_enter, and lift_res_tau, lift_calm_time > 0";
+    if (_lift_exit_threshold <= 0 || _lift_exit_threshold >= _lift_enter_threshold ||
+        _mismatch_filter_tau <= 0 || _lift_exit_hold_time <= 0) {
+      _error = "Need 0 < lift_exit_threshold < lift_enter_threshold, and mismatch_filter_tau, lift_exit_hold_time > 0";
       _params_ok = false;
       return;
     }
@@ -512,15 +509,15 @@ private:
   double _xi_R = 0.0;        // [0, 4] Indicates trust in encoder vs. gyro
 
   // Lift detection
-  bool   _wheels_lifted = false;  // True while the wheels are off the ground
-  double _yaw_res = 0.0;          // [rad/s] smoothed |encoder yaw rate - gyro yaw rate|
-  double _calm_time = 0.0;        // [s] how long the residual has been low while lifted
+  bool   _wheels_lifted = false;         // True while the wheels are off the ground
+  double _yaw_rate_mismatch_filt = 0.0;  // [rad/s] smoothed |encoder yaw rate - gyro yaw rate|
+  double _time_below_exit = 0.0;         // [s] how long the mismatch has been low while lifted
 
   // Lift detection parameters (set in set_params)
-  double _lift_res_enter = 0.0;   // [rad/s] above this: lifted
-  double _lift_res_exit = 0.0;    // [rad/s] below this (for _lift_calm_time): back on the ground
-  double _lift_res_tau = 0.0;     // [s] smoothing of the residual
-  double _lift_calm_time = 0.0;   // [s]
+  double _lift_enter_threshold = 0.0;   // [rad/s] above this: lifted
+  double _lift_exit_threshold = 0.0;    // [rad/s] below this (for _lift_exit_hold_time): back on the ground
+  double _mismatch_filter_tau = 0.0;    // [s] smoothing of the mismatch
+  double _lift_exit_hold_time = 0.0;    // [s]
 
   // Encoder-gyro fusion variables
   double _delta_attitude_EG = 0.0;   // [rad]
@@ -614,17 +611,23 @@ private:
   }
 
   // Lift detection from encoder/gyro yaw-rate inconsistency.
-  // Switching needs several readings in a row
+  // When the wheels are lifted they spin without turning the walker, so the two disagree.
   void update_lift_detection() {
-    if (!_time_ok || !_gyro_ok) { return; }
-    double res = fabs(_delta_attitude_E - _delta_attitude_G) / _T_c;     // [rad/s]
-    _yaw_res += _T_c / (_lift_res_tau + _T_c) * (res - _yaw_res);        // smoothing
+    if (!_time_ok || !_gyro_ok) { return; }   // need a valid time step and a real gyro value
+
+    double yaw_rate_mismatch = fabs(_delta_attitude_E - _delta_attitude_G) / _T_c;   // [rad/s]
+    double alpha = _T_c / (_mismatch_filter_tau + _T_c);                             // low-pass gain
+    _yaw_rate_mismatch_filt += alpha * (yaw_rate_mismatch - _yaw_rate_mismatch_filt);
 
     if (!_wheels_lifted) {
-      if (_yaw_res > _lift_res_enter) { _wheels_lifted = true; _calm_time = 0.0; }
+      if (_yaw_rate_mismatch_filt > _lift_enter_threshold) {
+        _wheels_lifted = true;
+        _time_below_exit = 0.0;
+      }
     } else {
-      _calm_time = (_yaw_res < _lift_res_exit) ? _calm_time + _T_c : 0.0;
-      if (_calm_time >= _lift_calm_time) { _wheels_lifted = false; }
+      // Back on the ground only after the mismatch has stayed low for a while
+      _time_below_exit = (_yaw_rate_mismatch_filt < _lift_exit_threshold) ? _time_below_exit + _T_c : 0.0;
+      if (_time_below_exit >= _lift_exit_hold_time) { _wheels_lifted = false; }
     }
   }
 
