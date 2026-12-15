@@ -291,6 +291,7 @@ public:
 
     // Data output
     out.clear();
+
     out["encoder"]["left_enc"]  = _current_enc_n_L;
     out["encoder"]["right_enc"] = _current_enc_n_R;
     out["encoder"]["delta_left_enc"]  = _current_enc_n_L - _prev_enc_n_L;
